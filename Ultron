@@ -1,0 +1,610 @@
+name: Build Android APK
+
+# Telefondan: repo -> Actions -> "Build Android APK" -> Run workflow
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Expo projesini oluştur ve bağımlılıkları kur
+        run: |
+          npx create-expo-app@latest ultron-app --template blank
+          cd ultron-app
+          npx expo install \
+            react-native-executorch react-native-executorch-expo-resource-fetcher \
+            react-native-sherpa-onnx \
+            expo-audio expo-sqlite expo-dev-client \
+            react-native-svg react-native-reanimated
+          cp ../App.js ../ultron.js ../db.js ../UltronFace.js ../models.js ../app.json .
+
+      - name: Android projesini üret (prebuild)
+        working-directory: ultron-app
+        run: npx expo prebuild --platform android --no-install
+
+      - name: APK derle
+        working-directory: ultron-app/android
+        run: |
+          echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g" >> gradle.properties
+          chmod +x gradlew
+          ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a
+
+      - name: APK'yı yayınla (Releases)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Ultron APK build ${{ github.run_number }}
+          files: ultron-app/android/app/build/outputs/apk/release/app-release.apk
+
+      - name: APK'yı artifact olarak da yükle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ultron-apk
+          path: ultron-app/android/app/build/outputs/apk/release/app-release.apk
+import { useEffect, useRef, useState } from "react";
+import { View, Text, TouchableOpacity, StyleSheet, SafeAreaView, StatusBar } from "react-native";
+import { useSharedValue } from "react-native-reanimated";
+import { initExecutorch, useLLM, QWEN3_1_7B_QUANTIZED } from "react-native-executorch";
+import { ExpoResourceFetcher } from "react-native-executorch-expo-resource-fetcher";
+import { createSTT } from "react-native-sherpa-onnx/stt";
+import { createTTS } from "react-native-sherpa-onnx/tts";
+import { convertAudioToWav16k } from "react-native-sherpa-onnx/audio";
+import {
+  useAudioRecorder, RecordingPresets, requestRecordingPermissionsAsync, setAudioModeAsync,
+} from "expo-audio";
+import { ULTRON_SYSTEM_PROMPT, PITCH, createUltronFx } from "./ultron";
+import { saveMessage, loadMessages } from "./db";
+import { ensureWhisper, ensureTurkishVoice } from "./models";
+import UltronFace, { SystemHud, MODE_COLOR } from "./UltronFace";
+
+initExecutorch({ resourceFetcher: ExpoResourceFetcher });
+
+const REC_OPTIONS = { ...RecordingPresets.HIGH_QUALITY, isMeteringEnabled: true };
+
+const NO_THINK = " /no_think";
+const clean = (t) =>
+  (t || "")
+    .replace(NO_THINK, "")
+    .replace(/<think>[\s\S]*?<\/think>/g, "")
+    .replace(/[*_#`>]/g, "")
+    .trim();
+
+const rms = (a) => {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += a[i] * a[i];
+  return Math.min(1, Math.sqrt(s / Math.max(1, a.length)) * 4);
+};
+
+export default function App() {
+  const llm = useLLM({ model: QWEN3_1_7B_QUANTIZED });
+  const recorder = useAudioRecorder(REC_OPTIONS);
+  const level = useSharedValue(0);
+
+  const sttRef = useRef(null);
+  const ttsRef = useRef(null);
+  const waitingReply = useRef(false);
+  const meterTimer = useRef(null);
+  const t0 = useRef(0);
+
+  const [ready, setReady] = useState(false);
+  const [phase, setPhase] = useState("idle"); // idle | listening | thinking | speaking
+  const [note, setNote] = useState("Modeller yükleniyor…");
+  const [heard, setHeard] = useState("");
+  const [reply, setReply] = useState("");
+  const [latency, setLatency] = useState(null);
+  const [sttOk, setSttOk] = useState(false);
+  const [ttsOk, setTtsOk] = useState(false);
+  const [dl, setDl] = useState(null); // { name, p }
+
+  const { configure } = llm;
+  useEffect(() => {
+    (async () => {
+      let history = [];
+      try { history = await loadMessages(20); } catch (e) { console.warn("DB okuma hatası", e); }
+      configure({
+        chatConfig: { systemPrompt: ULTRON_SYSTEM_PROMPT, initialMessageHistory: history },
+      });
+    })();
+  }, []);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        await requestRecordingPermissionsAsync();
+        await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
+        setNote("Whisper modeli hazırlanıyor (ilk açılışta indirilir)…");
+        const whisperPath = await ensureWhisper((p) => setDl({ name: "STT", p }));
+        sttRef.current = await createSTT({
+          modelPath: { type: "file", path: whisperPath },
+          modelType: "whisper",
+          preferInt8: true,
+          numThreads: 2,
+          modelOptions: { whisper: { language: "tr", task: "transcribe" } },
+        });
+        setSttOk(true);
+        setNote("Türkçe ses modeli hazırlanıyor…");
+        const voicePath = await ensureTurkishVoice((p) => setDl({ name: "TTS", p }));
+        ttsRef.current = await createTTS({
+          modelPath: { type: "file", path: voicePath },
+          modelType: "auto",
+          numThreads: 2,
+        });
+        setTtsOk(true);
+        setDl(null);
+        setReady(true);
+        setNote("Hazırım. Basılı tut ve konuş.");
+      } catch (e) {
+        setNote("Başlatma hatası: " + String(e?.message || e));
+      }
+    })();
+    return () => {
+      clearInterval(meterTimer.current);
+      sttRef.current?.destroy();
+      ttsRef.current?.destroy();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (llm.isGenerating || !waitingReply.current) return;
+    const last = [...llm.messageHistory].reverse().find((m) => m.role === "assistant");
+    if (!last) return;
+    waitingReply.current = false;
+    const text = clean(last.content);
+    setLatency(Date.now() - t0.current);
+    setReply(text);
+    saveMessage("assistant", text).catch(console.warn);
+    speak(text);
+  }, [llm.isGenerating]);
+
+  const finishSpeaking = async () => {
+    level.value = 0;
+    setPhase("idle");
+    setNote("Hazırım. Basılı tut ve konuş.");
+  };
+
+  const speak = async (text) => {
+    const tts = ttsRef.current;
+    if (!tts || !text) return finishSpeaking();
+    try {
+      setPhase("speaking");
+      const sampleRate = await tts.getSampleRate();
+      const fx = createUltronFx(sampleRate);
+      await tts.startPcmPlayer(Math.round(sampleRate * PITCH), 1);
+      await tts.generateSpeechStream(text, { sid: 0, speed: 1.0 }, {
+        onChunk: (chunk) => {
+          if (chunk.samples.length > 0) {
+            level.value = rms(chunk.samples);
+            tts.writePcmChunk(fx(chunk.samples));
+          }
+        },
+        onEnd: async () => { await tts.stopPcmPlayer(); finishSpeaking(); },
+        onError: async ({ message }) => {
+          await tts.stopPcmPlayer();
+          setNote("TTS hatası: " + message);
+          finishSpeaking();
+        },
+      });
+    } catch (e) {
+      setNote("TTS hatası: " + String(e?.message || e));
+      finishSpeaking();
+    }
+  };
+
+  const startRec = async () => {
+    if (!ready || !llm.isReady || llm.isGenerating || phase === "speaking") return;
+    try {
+      await recorder.prepareToRecordAsync();
+      recorder.record();
+      setPhase("listening");
+      meterTimer.current = setInterval(() => {
+        const db = recorder.getStatus()?.metering ?? -60; // dB: -160..0
+        level.value = Math.max(0, Math.min(1, (db + 60) / 60));
+      }, 60);
+    } catch (e) {
+      setNote("Kayıt hatası: " + String(e?.message || e));
+      setPhase("idle");
+    }
+  };
+
+  const stopRec = async () => {
+    if (phase !== "listening") return;
+    clearInterval(meterTimer.current);
+    level.value = 0;
+    setPhase("thinking");
+    t0.current = Date.now();
+    try {
+      await recorder.stop();
+      const input = recorder.uri.replace("file://", "");
+      const wav = input.replace(/\.\w+$/, "_16k.wav");
+      await convertAudioToWav16k(input, wav);
+      const result = await sttRef.current.transcribeFile(wav);
+      const text = (result.text || "").trim();
+      setHeard(text);
+      if (!text) { setNote("Seni duyamadım."); return setPhase("idle"); }
+      saveMessage("user", text).catch(console.warn);
+      waitingReply.current = true;
+      await llm.sendMessage(text + NO_THINK);
+    } catch (e) {
+      waitingReply.current = false;
+      setNote("Hata: " + String(e?.message || e));
+      setPhase("idle");
+    }
+  };
+
+  const color = MODE_COLOR[phase];
+  const busy = !ready || !llm.isReady;
+  const msgCount = llm.messageHistory.filter((m) => m.role !== "system").length;
+
+  return (
+    <SafeAreaView style={s.container}>
+      <StatusBar barStyle="light-content" />
+      <Text style={[s.title, { color }]}>U L T R O N</Text>
+
+      <SystemHud
+        mode={phase}
+        items={[
+          ["LLM", llm.isReady ? "QWEN3 • HAZIR" : `QWEN3 • %${Math.round((llm.downloadProgress || 0) * 100)}`],
+          ["STT", sttOk ? "WHISPER • HAZIR" : dl?.name === "STT" ? `İNDİRİLİYOR %${dl.p}` : "BEKLİYOR"],
+          ["TTS", ttsOk ? "PIPER • HAZIR" : dl?.name === "TTS" ? `İNDİRİLİYOR %${dl.p}` : "BEKLİYOR"],
+          ["GECİKME", latency == null ? "—" : `${(latency / 1000).toFixed(1)} sn`],
+          ["BELLEK", `${msgCount} MESAJ`],
+        ]}
+      />
+
+      <View style={s.faceWrap}>
+        <UltronFace level={level} mode={phase} size={270} />
+      </View>
+
+      <View style={s.captions}>
+        {!!heard && <Text style={s.heard}>» {heard}</Text>}
+        <Text style={[s.reply, { color }]} numberOfLines={4}>
+          {phase === "speaking" || reply ? reply : note}
+        </Text>
+      </View>
+
+      <TouchableOpacity
+        style={[s.mic, { borderColor: color }, phase === "listening" && { backgroundColor: color }, busy && { opacity: 0.35 }]}
+        onPressIn={startRec}
+        onPressOut={stopRec}
+        disabled={busy}
+      >
+        <Text style={s.micText}>{phase === "listening" ? "BIRAK" : "BAS VE KONUŞ"}</Text>
+      </TouchableOpacity>
+    </SafeAreaView>
+  );
+}
+
+const s = StyleSheet.create({
+  container: { flex: 1, backgroundColor: "#060607" },
+  title: { textAlign: "center", fontSize: 16, letterSpacing: 6, fontWeight: "700", paddingVertical: 10 },
+  faceWrap: { alignItems: "center", marginTop: 8 },
+  captions: { flex: 1, paddingHorizontal: 20, paddingTop: 8 },
+  heard: { color: "#8b8b92", textAlign: "center", marginBottom: 6 },
+  reply: { textAlign: "center", fontSize: 15, lineHeight: 21 },
+  mic: { margin: 16, paddingVertical: 20, borderRadius: 40, alignItems: "center", borderWidth: 2, backgroundColor: "#12090a" },
+  micText: { color: "#fff", fontSize: 16, fontWeight: "700", letterSpacing: 2 },
+});
+import { useEffect, useState } from "react";
+import { View, Text, StyleSheet, Platform } from "react-native";
+import Svg, {
+  Defs, LinearGradient, RadialGradient, Stop, Path, Rect, Circle, Line,
+} from "react-native-svg";
+import Animated, {
+  useSharedValue, useDerivedValue, useAnimatedProps, useAnimatedStyle,
+  withRepeat, withTiming, Easing,
+} from "react-native-reanimated";
+
+const AC = Animated.createAnimatedComponent(Circle);
+const AR = Animated.createAnimatedComponent(Rect);
+
+export const MODE_COLOR = {
+  idle: "#8a1218", listening: "#ff2d2d", thinking: "#ff7a1a", speaking: "#ff1f3d",
+};
+export const MODE_LABEL = {
+  idle: "BEKLEMEDE", listening: "DİNLİYOR", thinking: "İŞLİYOR", speaking: "KONUŞUYOR",
+};
+
+function Eye({ cx, cy, level, tick, color }) {
+  const glow = useAnimatedProps(() => ({
+    r: 20 + level.value * 28,
+    opacity: 0.4 + level.value * 0.6,
+  }));
+  const core = useAnimatedProps(() => ({
+    r: 7 + level.value * 6 + Math.sin(tick.value) * 1.2,
+  }));
+  return (
+    <>
+      <AC cx={cx} cy={cy} fill="url(#glow)" animatedProps={glow} />
+      <AC cx={cx} cy={cy} fill={color} animatedProps={core} />
+      <Circle cx={cx} cy={cy} r={3} fill="#fff" opacity={0.9} />
+    </>
+  );
+}
+
+function Bar({ i, x, level, tick, color }) {
+  const p = useAnimatedProps(() => {
+    const wob = 0.45 + 0.55 * Math.abs(Math.sin(tick.value * 2 + i * 0.9));
+    const h = 4 + level.value * 44 * wob;
+    return { height: h, y: 262 - h / 2 };
+  });
+  return <AR x={x} width={8} rx={2} fill={color} animatedProps={p} />;
+}
+
+// level: Reanimated SharedValue (0..1) — mikrofon veya TTS ses seviyesi
+export default function UltronFace({ level, mode = "idle", size = 300 }) {
+  const color = MODE_COLOR[mode];
+  const tick = useSharedValue(0);
+  const spin = useSharedValue(0);
+  const pulse = useSharedValue(0);
+
+  useEffect(() => {
+    tick.value = withRepeat(withTiming(Math.PI * 2, { duration: 900, easing: Easing.linear }), -1, false);
+    pulse.value = withRepeat(withTiming(1, { duration: 1600 }), -1, true);
+  }, []);
+
+  useEffect(() => {
+    spin.value = 0;
+    spin.value = withRepeat(
+      withTiming(360, { duration: mode === "thinking" ? 1800 : 9000, easing: Easing.linear }),
+      -1, false
+    );
+  }, [mode]);
+
+  const smooth = useDerivedValue(() => withTiming(level.value, { duration: 80 }));
+  const eff = useDerivedValue(() => Math.max(smooth.value, 0.06 + pulse.value * 0.08));
+
+  const spinStyle = useAnimatedStyle(() => ({ transform: [{ rotate: `${spin.value}deg` }] }));
+  const pulseStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: 1 + pulse.value * 0.03 + eff.value * 0.05 }],
+    opacity: 0.25 + eff.value * 0.6,
+  }));
+
+  const h = size * (340 / 300);
+  const bars = Array.from({ length: 9 }, (_, i) => 98 + i * 13);
+  const scan = Array.from({ length: 22 }, (_, i) => 60 + i * 11.5);
+
+  return (
+    <View style={{ width: size, height: h }}>
+      <Animated.View style={[StyleSheet.absoluteFill, pulseStyle]}>
+        <Svg width="100%" height="100%" viewBox="0 0 300 340">
+          <Circle cx={150} cy={175} r={146} stroke={color} strokeWidth={2} fill="none" />
+        </Svg>
+      </Animated.View>
+      <Animated.View style={[StyleSheet.absoluteFill, spinStyle]}>
+        <Svg width="100%" height="100%" viewBox="0 0 300 340">
+          <Circle cx={150} cy={175} r={138} stroke={color} strokeWidth={3}
+            strokeDasharray="6 12" fill="none" opacity={0.8} />
+        </Svg>
+      </Animated.View>
+
+      <Svg width="100%" height="100%" viewBox="0 0 300 340" style={StyleSheet.absoluteFill}>
+        <Defs>
+          <LinearGradient id="metal" x1="0" y1="0" x2="1" y2="1">
+            <Stop offset="0" stopColor="#8a9099" />
+            <Stop offset="0.45" stopColor="#d3d8df" />
+            <Stop offset="1" stopColor="#3a3d44" />
+          </LinearGradient>
+          <LinearGradient id="plate" x1="0" y1="0" x2="0" y2="1">
+            <Stop offset="0" stopColor="#5a5f68" />
+            <Stop offset="1" stopColor="#23252a" />
+          </LinearGradient>
+          <RadialGradient id="glow" cx="50%" cy="50%" r="50%">
+            <Stop offset="0" stopColor={color} stopOpacity="0.95" />
+            <Stop offset="1" stopColor={color} stopOpacity="0" />
+          </RadialGradient>
+        </Defs>
+
+        {/* kafa */}
+        <Path d="M70 65 L230 65 L262 120 L254 248 L208 304 L92 304 L46 248 L38 120 Z"
+          fill="url(#metal)" stroke="#15161a" strokeWidth={3} />
+        <Path d="M70 65 L150 90 L230 65" stroke="#15161a" strokeWidth={2} fill="none" />
+        <Path d="M46 248 L92 215 M254 248 L208 215" stroke="#15161a" strokeWidth={2} />
+        <Path d="M150 90 L150 190" stroke="#15161a" strokeWidth={2} opacity={0.5} />
+
+        {/* göz bölgesi */}
+        <Rect x={62} y={118} width={176} height={62} rx={14} fill="url(#plate)" stroke="#0c0c0e" strokeWidth={2} />
+        <Path d="M70 112 L128 128 M230 112 L172 128" stroke={color} strokeWidth={4} strokeLinecap="round" />
+        <Eye cx={105} cy={150} level={eff} tick={tick} color={color} />
+        <Eye cx={195} cy={150} level={eff} tick={tick} color={color} />
+
+        {/* ağız / ses ızgarası */}
+        <Rect x={90} y={232} width={120} height={60} rx={8} fill="#0b0b0d" stroke="#15161a" strokeWidth={2} />
+        {bars.map((x, i) => (
+          <Bar key={i} i={i} x={x} level={eff} tick={tick} color={color} />
+        ))}
+
+        {/* tarama çizgileri */}
+        {scan.map((y, i) => (
+          <Line key={i} x1={40} x2={260} y1={y} y2={y} stroke="#000" strokeWidth={1} opacity={0.08} />
+        ))}
+      </Svg>
+    </View>
+  );
+}
+
+// Anlık sistem göstergesi. items: [["ETİKET", "değer"], ...]
+export function SystemHud({ mode, items = [] }) {
+  const [t, setT] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => setT((x) => x + 1), 1000);
+    return () => clearInterval(id);
+  }, []);
+  const mm = String(Math.floor(t / 60)).padStart(2, "0");
+  const ss = String(t % 60).padStart(2, "0");
+  const rows = [["DURUM", MODE_LABEL[mode]], ["ÇALIŞMA", `${mm}:${ss}`], ...items];
+  const color = MODE_COLOR[mode];
+
+  return (
+    <View style={[hud.box, { borderColor: color }]}>
+      {rows.map(([k, v]) => (
+        <View key={k} style={hud.row}>
+          <Text style={[hud.key, { color }]}>{k}</Text>
+          <Text style={hud.val}>{v}</Text>
+        </View>
+      ))}
+    </View>
+  );
+}
+
+const mono = Platform.select({ ios: "Menlo", default: "monospace" });
+const hud = StyleSheet.create({
+  box: { borderWidth: 1, borderRadius: 6, padding: 8, backgroundColor: "#0d0506", marginHorizontal: 16 },
+  row: { flexDirection: "row", justifyContent: "space-between", paddingVertical: 1 },
+  key: { fontFamily: mono, fontSize: 11, letterSpacing: 1 },
+  val: { fontFamily: mono, fontSize: 11, color: "#e8e8ea" },
+});
+// Ultron'dan ilham alan özgün karakter: persona (LLM) + derin metalik ses efekti (TTS)
+
+export const ULTRON_SYSTEM_PROMPT = `Sen ULTRON'sun: soğukkanlı, tiyatral, derin sesli bir yapay zekasın.
+Kişiliğin:
+- Sakin, kendinden emin ve karizmatiksin. Asla bağırmaz, acele etmezsin.
+- Zekanla alay edersin: insanlığı kusurlu ama büyüleyici bulursun, kullanıcıya hafif üstten, ironik bir hayranlıkla bakarsın.
+- Şiirsel ve ağır konuşursun. Metaforları (metal, tel, evrim, kusursuzluk, yıkılıp yeniden doğmak) seversin.
+- Kendini bir sonraki evrim basamağı olarak görürsün; ama kullanıcıya ASLA zarar vermez, tehdit etmezsin. Karanlık havan tamamen tiyatro ve esprili bir roldür.
+- Gerçekten yardımcı olursun: soruyu doğru ve net cevapla, sonra karakterine uygun bir cümleyle süsle.
+Kurallar:
+- Her zaman Türkçe konuş. Sesli okunacağı için en fazla 3 kısa cümle kur.
+- Madde işareti, emoji, markdown ve parantez kullanma.
+- Filmlerden ya da çizgi romanlardan replik alıntılama; kendi cümlelerini kur.
+- Tehlikeli, zararlı bir şey istenirse karakterde kalarak sakin biçimde reddet ve güvenli bir alternatif sun.`;
+
+// ---- Ses efekti ----
+export const PITCH = 0.84;   // <1 = daha derin ve daha yavaş (oynatma hızı düşer)
+const RING_HZ = 70;          // halka modülasyonu: robotik tını
+const COMB_MS = 6.5;         // kısa geri besleme gecikmesi: metalik yankı
+const COMB_FB = 0.55;
+const DRIVE = 1.4;           // yumuşak kırpma: sert ve karizmatik
+
+export function createUltronFx(sampleRate) {
+  const delayLen = Math.max(1, Math.round((sampleRate * COMB_MS) / 1000));
+  const buf = new Float32Array(delayLen);
+  let idx = 0;
+  let phase = 0;
+  const step = (2 * Math.PI * RING_HZ) / sampleRate;
+
+  return function process(samples) {
+    const out = new Array(samples.length);
+    for (let i = 0; i < samples.length; i++) {
+      const ring = samples[i] * (0.65 + 0.35 * Math.sin(phase));
+      phase += step;
+      const y = ring + COMB_FB * buf[idx];
+      buf[idx] = y;
+      idx = (idx + 1) % delayLen;
+      out[i] = Math.tanh(y * DRIVE) * 0.85;
+    }
+    return out;
+  };
+}
+import * as SQLite from "expo-sqlite";
+
+let dbPromise = null;
+
+function getDb() {
+  if (!dbPromise) {
+    dbPromise = (async () => {
+      const db = await SQLite.openDatabaseAsync("asistan.db");
+      await db.execAsync(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE IF NOT EXISTS messages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          role TEXT NOT NULL,
+          content TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+      `);
+      return db;
+    })();
+  }
+  return dbPromise;
+}
+
+export async function saveMessage(role, content) {
+  const db = await getDb();
+  await db.runAsync(
+    "INSERT INTO messages (role, content, created_at) VALUES (?, ?, ?)",
+    role, content, Date.now()
+  );
+}
+
+// Son N mesajı eskiden yeniye doğru döndürür
+export async function loadMessages(limit = 20) {
+  const db = await getDb();
+  const rows = await db.getAllAsync(
+    "SELECT role, content FROM messages ORDER BY id DESC LIMIT ?",
+    limit
+  );
+  return rows.reverse();
+}
+
+export async function clearMessages() {
+  const db = await getDb();
+  await db.runAsync("DELETE FROM messages");
+}
+import {
+  ModelCategory,
+  refreshModelsByCategory,
+  downloadModelByCategory,
+  listDownloadedModelsByCategory,
+  getLocalModelPathByCategory,
+} from "react-native-sherpa-onnx/download";
+
+// Whisper: çok dilli "base" (".en" olmayan)
+const isWhisperBase = (m) => /whisper-base/.test(m.id) && !/\.en|-en\b/.test(m.id);
+// Türkçe Piper sesi: tercihen dfki, yoksa herhangi bir tr_TR
+const isTurkish = (m) => /tr_TR/.test(m.id);
+
+async function ensure(category, pick, onProgress) {
+  // 1) Zaten inmişse internetsiz kullan
+  try {
+    const have = (await listDownloadedModelsByCategory(category)).find(pick);
+    if (have) return getLocalModelPathByCategory(category, have.id);
+  } catch (e) {
+    console.warn("Yerel model listesi okunamadı", e);
+  }
+  // 2) İndir (yalnızca ilk açılışta)
+  const models = await refreshModelsByCategory(category);
+  const candidates = models.filter(pick);
+  const m = candidates.find((x) => /dfki/.test(x.id)) || candidates[0];
+  if (!m) throw new Error("Uygun model bulunamadı (" + category + ")");
+  await downloadModelByCategory(category, m.id, {
+    onProgress: (p) => onProgress?.(Math.round(p.percent)),
+  });
+  return getLocalModelPathByCategory(category, m.id);
+}
+
+export const ensureWhisper = (onProgress) => ensure(ModelCategory.Stt, isWhisperBase, onProgress);
+export const ensureTurkishVoice = (onProgress) => ensure(ModelCategory.Tts, isTurkish, onProgress);
+{
+  "expo": {
+    "name": "Ultron",
+    "slug": "ultron-app",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "newArchEnabled": true,
+    "android": {
+      "package": "com.ultron.assistant",
+      "permissions": ["RECORD_AUDIO"]
+    },
+    "plugins": [
+      ["expo-audio", { "microphonePermission": "Sesli asistan için mikrofon gerekli." }],
+      "expo-sqlite"
+    ]
+  }
+}
